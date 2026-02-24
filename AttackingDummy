@@ -1,0 +1,475 @@
+local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local Debris = game:GetService("Debris")
+
+-- npc configuration, so you can tweak these
+local CONFIG = {
+	-- detection
+	AggroRange = 40,
+	AttackRange = 5,
+	SightAngle = 90,
+	LoseTargetRange = 60,
+
+	-- movement
+	WalkSpeed = 14,
+	ChaseSpeed = 22,
+	PatrolRadius = 20,
+
+	-- combat
+	BaseDamage = 12,
+	AttackCooldown = 1.4,
+	KnockbackForce = 55,
+	MaxHealth = 300,
+
+
+	-- pathfinding
+	PathUpdateRate = 0.5,
+	WaypointReach = 3,
+
+	-- rotation
+	RotationSpeed = 0.18,
+}
+
+local npc = script.Parent
+local humanoid = npc:WaitForChild("Humanoid")
+local rootPart = npc:WaitForChild("HumanoidRootPart")
+local animator = humanoid:WaitForChild("Animator")
+
+-- kill the default roblox animate script so it doesn't fight our animations
+local defaultAnimate = npc:FindFirstChild("Animate")
+if defaultAnimate then defaultAnimate.Enabled = false end
+
+humanoid.MaxHealth = CONFIG.MaxHealth
+humanoid.Health = CONFIG.MaxHealth
+humanoid.WalkSpeed = CONFIG.WalkSpeed
+
+-- load animations
+local animIdle = Instance.new("Animation")
+animIdle.AnimationId = "rbxassetid://134593474269449"
+
+local animWalk = Instance.new("Animation")
+animWalk.AnimationId = "rbxassetid://81829503592163"
+
+local animFall = Instance.new("Animation")
+animFall.AnimationId = "rbxassetid://123075147750986"
+
+local animPunch = Instance.new("Animation")
+animPunch.AnimationId = "rbxassetid://78725510004142"
+
+local trackIdle  = animator:LoadAnimation(animIdle)
+local trackWalk  = animator:LoadAnimation(animWalk)
+local trackFall  = animator:LoadAnimation(animFall)
+local trackPunch = animator:LoadAnimation(animPunch)
+
+trackIdle.Priority  = Enum.AnimationPriority.Idle
+trackWalk.Priority  = Enum.AnimationPriority.Movement
+trackFall.Priority  = Enum.AnimationPriority.Movement
+trackPunch.Priority = Enum.AnimationPriority.Action
+
+-- punch sound parented to the root part so it plays in world space
+local punchSound = Instance.new("Sound")
+punchSound.SoundId = "rbxassetid://140139514810063"
+punchSound.Volume = 1
+punchSound.Parent = rootPart
+
+local currentTrack = nil
+
+-- only switch animations when they actually change
+local function playAnim(track)
+	if currentTrack == track then return end
+	if currentTrack and track ~= trackPunch then
+		currentTrack:Stop()
+	end
+	currentTrack = track
+	track:Play()
+end
+
+-- state machine
+
+local StateMachine = {}
+StateMachine.__index = StateMachine
+
+function StateMachine.new(initialState)
+	local self = setmetatable({}, StateMachine)
+	self.current = initialState
+	self.previous = nil
+	self.callbacks = {}
+	return self
+end
+
+function StateMachine:register(state, onEnter, onExit)
+	self.callbacks[state] = { onEnter = onEnter, onExit = onExit }
+end
+
+function StateMachine:transition(newState)
+	if self.current == newState then return end
+	local old = self.callbacks[self.current]
+	if old and old.onExit then old.onExit() end
+	self.previous = self.current
+	self.current = newState
+	local fresh = self.callbacks[newState]
+	if fresh and fresh.onEnter then fresh.onEnter() end
+end
+
+-- the "brain"
+
+local AI = {
+	target          = nil,
+	waypoints       = {},
+	currentWaypoint = 1,
+	lastPathTime    = 0,
+	lastAttackTime  = 0,
+	spawnPosition   = rootPart.Position,
+	patrolTarget    = nil,
+	dead            = false,
+	walkThread      = nil,  -- reference to the active walk coroutine so we can cancel it
+}
+
+local fsm = StateMachine.new("Idle")
+
+-- utility functions
+
+local function getNearestPlayer()
+	local closest, closestDist = nil, math.huge
+	for _, player in ipairs(Players:GetPlayers()) do
+		local char = player.Character
+		if not char then continue end
+		local hrp = char:FindFirstChild("HumanoidRootPart")
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hrp and hum and hum.Health > 0 then
+			local dist = (hrp.Position - rootPart.Position).Magnitude
+			if dist < closestDist then
+				closestDist = dist
+				closest = hrp
+			end
+		end
+	end
+	return closest, closestDist
+end
+
+local function hasLineOfSight(targetPart)
+	local origin = rootPart.Position + Vector3.new(0, 1.5, 0)
+	local direction = (targetPart.Position - origin)
+	local distance = direction.Magnitude
+
+	local forward = rootPart.CFrame.LookVector
+	local toTarget = direction.Unit
+	local dot = forward:Dot(toTarget)
+	local angleDeg = math.deg(math.acos(math.clamp(dot, -1, 1)))
+	if angleDeg > CONFIG.SightAngle then return false end
+
+	local params = RaycastParams.new()
+	params.FilterDescendantsInstances = { npc }
+	params.FilterType = Enum.RaycastFilterType.Exclude
+
+	local result = workspace:Raycast(origin, direction.Unit * distance, params)
+	if result then
+		local hit = result.Instance
+		if hit:IsDescendantOf(targetPart.Parent) or hit == targetPart then
+			return true
+		end
+		return false
+	end
+	return true
+end
+
+local function rotateToward(targetPos)
+	local lookDir = (targetPos - rootPart.Position) * Vector3.new(1, 0, 1)
+	if lookDir.Magnitude < 0.1 then return end
+	local goalCF = CFrame.lookAt(rootPart.Position, rootPart.Position + lookDir)
+	rootPart.CFrame = rootPart.CFrame:Lerp(goalCF, CONFIG.RotationSpeed)
+end
+
+local function pickPatrolWaypoint()
+	local angle = math.random() * math.pi * 2
+	local radius = math.random(5, CONFIG.PatrolRadius)
+	local offset = Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius)
+	return AI.spawnPosition + offset
+end
+
+local function applyKnockback(targetHRP, sourcePos)
+	local direction = (targetHRP.Position - sourcePos).Unit
+	local bodyVel = Instance.new("BodyVelocity")
+	bodyVel.Velocity = (direction + Vector3.new(0, 0.4, 0)) * CONFIG.KnockbackForce
+	bodyVel.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+	bodyVel.P = 1e4
+	bodyVel.Parent = targetHRP
+	Debris:AddItem(bodyVel, 0.18)
+end
+
+local function dealDamage(targetCharacter, amount)
+	local hum = targetCharacter:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health > 0 then
+		hum:TakeDamage(amount)
+		local hrp = targetCharacter:FindFirstChild("HumanoidRootPart")
+		if hrp then applyKnockback(hrp, rootPart.Position) end
+	end
+end
+
+local function spawnDamageIndicator(position, damage)
+	local billboard = Instance.new("BillboardGui")
+	billboard.Size = UDim2.new(0, 60, 0, 30)
+	billboard.StudsOffset = Vector3.new(0, 2, 0)
+	billboard.AlwaysOnTop = false
+	billboard.StudsOffsetWorldSpace = position + Vector3.new(0, 2, 0)
+	billboard.Parent = workspace
+
+	local label = Instance.new("TextLabel", billboard)
+	label.Size = UDim2.new(1, 0, 1, 0)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Color3.fromRGB(255, 80, 60)
+	label.TextStrokeTransparency = 0
+	label.Font = Enum.Font.GothamBold
+	label.TextScaled = true
+	label.Text = "-" .. tostring(math.floor(damage))
+
+	TweenService:Create(label, TweenInfo.new(1.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		TextTransparency = 1,
+		TextStrokeTransparency = 1,
+	}):Play()
+
+	Debris:AddItem(billboard, 1.2)
+end
+
+-- pathfinding
+
+-- cancel whatever walk thread is currently running before starting a new one
+local function stopWalkThread()
+	if AI.walkThread then
+		task.cancel(AI.walkThread)
+		AI.walkThread = nil
+	end
+	humanoid:MoveTo(rootPart.Position) -- stop in place
+end
+
+local function computePath(destination)
+	stopWalkThread()
+
+	local agentParams = {
+		AgentHeight = 5,
+		AgentRadius = 2,
+		AgentCanJump = true,
+		AgentCanClimb = false,
+	}
+	local newPath = PathfindingService:CreatePath(agentParams)
+	local success = pcall(function()
+		newPath:ComputeAsync(rootPart.Position, destination)
+	end)
+
+	if not success or newPath.Status ~= Enum.PathStatus.Success then return end
+
+	AI.waypoints = newPath:GetWaypoints()
+	AI.currentWaypoint = 2
+
+	-- single walk thread; cancelling it above ensures only one ever runs at a time
+	AI.walkThread = task.spawn(function()
+		while AI.currentWaypoint <= #AI.waypoints and not AI.dead do
+			local wp = AI.waypoints[AI.currentWaypoint]
+
+			if wp.Action == Enum.PathWaypointAction.Jump then
+				humanoid.Jump = true
+			end
+
+			humanoid:MoveTo(wp.Position)
+			-- give it a timeout so we don't hang forever on a stuck waypoint
+			local reached = humanoid.MoveToFinished:Wait()
+			if not reached then break end
+
+			AI.currentWaypoint += 1
+		end
+		AI.walkThread = nil
+	end)
+end
+
+-- death handler
+
+local function onDeath()
+	if AI.dead then return end
+	AI.dead = true
+	stopWalkThread()
+	fsm:transition("Dead")
+	humanoid.WalkSpeed = 0
+
+	for _, part in ipairs(npc:GetDescendants()) do
+		if part:IsA("BasePart") and part ~= rootPart then
+			part.CanCollide = true
+		end
+	end
+
+	task.delay(2.5, function()
+		for _, part in ipairs(npc:GetDescendants()) do
+			if part:IsA("BasePart") or part:IsA("Decal") then
+				TweenService:Create(part, TweenInfo.new(1, Enum.EasingStyle.Linear), {
+					Transparency = 1,
+				}):Play()
+			end
+		end
+		task.delay(1.1, function()
+			npc:Destroy()
+		end)
+	end)
+end
+
+humanoid.Died:Connect(onDeath)
+
+-- state callbacks
+
+fsm:register("Idle",
+	function()
+		humanoid.WalkSpeed = CONFIG.WalkSpeed
+		stopWalkThread()
+		AI.target = nil
+		playAnim(trackIdle)
+	end,
+	nil
+)
+
+fsm:register("Patrol",
+	function()
+		humanoid.WalkSpeed = CONFIG.WalkSpeed
+		playAnim(trackWalk)
+		AI.patrolTarget = pickPatrolWaypoint()
+		computePath(AI.patrolTarget)
+	end,
+	nil
+)
+
+fsm:register("Chase",
+	function()
+		humanoid.WalkSpeed = CONFIG.ChaseSpeed
+		playAnim(trackWalk)
+	end,
+	nil
+)
+
+fsm:register("Attack",
+	function()
+		humanoid.WalkSpeed = 0
+		stopWalkThread()  -- stop moving entirely while attacking
+		playAnim(trackIdle)
+	end,
+	function()
+		humanoid.WalkSpeed = CONFIG.ChaseSpeed
+	end
+)
+
+-- patrol tick
+
+local patrolIdleTimer = 0
+
+local function tickPatrol(dt)
+	patrolIdleTimer -= dt
+	if patrolIdleTimer > 0 then return end
+
+	if AI.patrolTarget then
+		local dist = (rootPart.Position - AI.patrolTarget).Magnitude
+		if dist <= CONFIG.WaypointReach + 1 then
+			patrolIdleTimer = math.random(2, 5)
+			playAnim(trackIdle)
+			AI.patrolTarget = pickPatrolWaypoint()
+			computePath(AI.patrolTarget)
+		end
+	end
+end
+
+-- main ai loop
+
+local clock = 0
+
+RunService.Heartbeat:Connect(function(dt)
+	if AI.dead then return end
+	if humanoid.Health <= 0 then return end
+
+	clock += dt
+
+	-- fall animation overrides everything else when airborne
+	if humanoid.FloorMaterial == Enum.Material.Air and rootPart.AssemblyLinearVelocity.Y < -4 then
+		playAnim(trackFall)
+	end
+
+	if fsm.current == "Idle" then
+		local hrp, dist = getNearestPlayer()
+		if hrp and dist <= CONFIG.AggroRange and hasLineOfSight(hrp) then
+			AI.target = hrp
+			fsm:transition("Chase")
+		else
+			if clock > 2 then
+				fsm:transition("Patrol")
+				clock = 0
+			end
+		end
+
+	elseif fsm.current == "Patrol" then
+		tickPatrol(dt)
+		local hrp, dist = getNearestPlayer()
+		if hrp and dist <= CONFIG.AggroRange and hasLineOfSight(hrp) then
+			AI.target = hrp
+			fsm:transition("Chase")
+		end
+
+	elseif fsm.current == "Chase" then
+		if not AI.target or not AI.target.Parent then
+			fsm:transition("Idle"); return
+		end
+
+		local dist = (rootPart.Position - AI.target.Position).Magnitude
+
+		if dist > CONFIG.LoseTargetRange then
+			fsm:transition("Patrol"); return
+		end
+
+		if dist <= CONFIG.AttackRange then
+			fsm:transition("Attack"); return
+		end
+
+		-- recompute regularly so the npc tracks the player's current position
+		if clock - AI.lastPathTime >= CONFIG.PathUpdateRate then
+			AI.lastPathTime = clock
+			computePath(AI.target.Position)
+		end
+
+	elseif fsm.current == "Attack" then
+		if not AI.target or not AI.target.Parent then
+			fsm:transition("Idle"); return
+		end
+
+		local dist = (rootPart.Position - AI.target.Position).Magnitude
+
+		if dist > CONFIG.AttackRange + 2 then
+			fsm:transition("Chase"); return
+		end
+
+		rotateToward(AI.target.Position)
+
+		if clock - AI.lastAttackTime >= CONFIG.AttackCooldown then
+			AI.lastAttackTime = clock
+			-- play punch animation and sound together
+			trackPunch:Play()
+			punchSound:Play()
+			dealDamage(AI.target.Parent, CONFIG.BaseDamage)
+			spawnDamageIndicator(AI.target.Position, CONFIG.BaseDamage)
+		end
+
+	end
+end)
+
+humanoid.HealthChanged:Connect(function(newHealth)
+	if AI.dead then return end
+	if newHealth < humanoid.Health then
+		if fsm.current == "Idle" or fsm.current == "Patrol" then
+			local hrp, _ = getNearestPlayer()
+			if hrp then
+				AI.target = hrp
+				fsm:transition("Chase")
+			end
+		end
+	end
+end)
+
+task.wait(1)
+fsm:transition("Idle")
+print("script loaded and working for:", npc.Name)
+
+-- animations and sound effects arent mine but i used them for this! and uh hope i get the role.
